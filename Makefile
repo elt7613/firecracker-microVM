@@ -1,4 +1,4 @@
-.PHONY: setup local-up demo test local-down typecheck
+.PHONY: setup local-up demo test test-all local-down typecheck
 
 setup:                ## check KVM and fetch pinned assets, then build the rootfs
 	bash scripts/setup.sh

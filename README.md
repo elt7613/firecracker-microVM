@@ -102,7 +102,7 @@ make local-down # tear everything down: processes, namespaces, interfaces, run/
 | `make local-up` | Starts `worker-a` (`:7001`, netns `fcw-a`) and `worker-b` (`:7002`, netns `fcw-b`) agent processes, then the control plane + proxy (`:8080` / `:9000`) |
 | `make demo` | Runs `src/demo/run.ts`: creates a sandbox, writes and starts the counter server, opens one client connection, migrates it, and reports measured results |
 | `make local-down` | Kills the agent/control-plane processes and any leftover Firecracker process, tears down both network namespaces, removes `run/` |
-| `make test` | `npx vitest run` — unit tests always; integration tests run too if invoked as root |
+| `make test` | `npx vitest run` — unit tests always; the netns/vm-lifecycle/agent-api integration tests run too if invoked as root; `failures.test.ts` additionally needs `make local-up` already running regardless of root |
 | `make test-all` | Same, run under `sudo -E` so the integration tests that need namespaces and KVM also run |
 | `make typecheck` | `npx tsc --noEmit` |
 
@@ -158,7 +158,7 @@ GET  /v1/sandboxes/:id/migrations/:move   migration status snapshot
 GET  /v1/sandboxes/:id/migrations/:move/events   SSE progress stream
 ```
 
-IDs are `sb_<nanoid>` / `mig_<nanoid>`. POSTs accept an `Idempotency-Key` header —
+IDs are `sb_<hex>` / `mig_<hex>` (a random hex token, not a nanoid). POSTs accept an `Idempotency-Key` header —
 a repeat returns the original result. A second in-flight migration on the same
 sandbox gets `409` carrying the existing migration ID. Errors are
 `{error: {code, message}}` with real status codes.

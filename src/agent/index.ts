@@ -24,7 +24,7 @@ const GUEST_HOST = `10.0.${OCTET}.2`;
 const TRANSFER_FILES = ["vmstate", "mem", "rootfs.ext4"];
 
 const vm = new VmManager({
-  workerId: WORKER_ID, ns: NS, guestHost: GUEST_HOST,
+  ns: NS, guestHost: GUEST_HOST,
   workDir: WORK_DIR, assetsDir: ASSETS, uid: UID, gid: GID,
 });
 
@@ -46,14 +46,14 @@ router.post("/resume", async () => { await vm.resume(); return { ok: true }; });
 router.post("/snapshot", async () => vm.snapshot());
 
 router.post("/send-state", async (ctx) => {
-  const { sandboxId, destUrl, files } = await ctx.body<{ sandboxId: string; destUrl: string; files?: string[] }>();
+  const { destUrl, files } = await ctx.body<{ destUrl: string; files?: string[] }>();
   const bytesSent = await sendState({
-    workDir: WORK_DIR, destUrl, sandboxId, files: files ?? TRANSFER_FILES,
+    workDir: WORK_DIR, destUrl, files: files ?? TRANSFER_FILES,
   });
   return { bytesSent };
 });
 
-router.post("/state/:sandboxId/:name", async (ctx) => {
+router.post("/state/:name", async (ctx) => {
   if (!TRANSFER_FILES.includes(ctx.params.name)) {
     throw new HttpError(400, "bad_file", `refusing unknown state file ${ctx.params.name}`);
   }
@@ -76,7 +76,6 @@ router.post("/restore", async (ctx) => {
   return { ok: true };
 });
 
-router.post("/kill", async () => { await vm.kill(); return { ok: true }; });
 router.post("/wipe", async () => { await vm.wipe(); return { ok: true }; });
 
 router.get("/guest/ping", async () => ({ ok: await vm.guest().ping(2000) }));

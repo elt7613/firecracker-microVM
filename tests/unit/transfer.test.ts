@@ -78,7 +78,6 @@ describe("state transfer", () => {
         const sent = await sendState({
           workDir: sendDir,
           destUrl: `http://localhost:${port}`,
-          sandboxId: "test-sb",
           files: ["large.bin"],
         });
 

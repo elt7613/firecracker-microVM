@@ -18,7 +18,6 @@ export interface WorkerClient {
   commitState(expected: Record<string, number>): Promise<void>;
   discardState(): Promise<void>;
   restore(sandboxId: string): Promise<void>;
-  kill(): Promise<void>;
   wipe(): Promise<void>;
   writeFile(path: string, content: string, mode?: string): Promise<{ bytes: number }>;
   runCommand(command: string, background: boolean): Promise<GuestExecResult>;
@@ -43,7 +42,6 @@ export class HttpWorkerClient implements WorkerClient {
   async commitState(expected: Record<string, number>) { await this.post("/commit-state", { expected }); }
   async discardState() { await this.post("/discard-state"); }
   async restore(sandboxId: string) { await this.post("/restore", { sandboxId }); }
-  async kill() { await this.post("/kill"); }
   async wipe() { await this.post("/wipe"); }
   writeFile(path: string, content: string, mode?: string) { return this.post<{ bytes: number }>("/guest/files", { path, content, mode }); }
   runCommand(command: string, background: boolean) { return this.post<GuestExecResult>("/guest/commands", { command, background }); }

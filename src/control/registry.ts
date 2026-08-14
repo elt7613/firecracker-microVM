@@ -21,8 +21,6 @@ export class SandboxRegistry {
     return found;
   }
 
-  list(): SandboxRecord[] { return [...this.sandboxes.values()]; }
-
   setWorker(id: SandboxId, worker: WorkerId): void { this.get(id).worker = worker; }
   setState(id: SandboxId, state: SandboxRecord["state"]): void { this.get(id).state = state; }
   addPort(id: SandboxId, mapping: PortMapping): void { this.get(id).ports.push(mapping); }

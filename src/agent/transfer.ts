@@ -8,7 +8,6 @@ import { HttpError } from "../shared/http.js";
 export interface SendStateOptions {
   workDir: string;
   destUrl: string;
-  sandboxId: string;
   files: string[];
   onProgress?: (bytesSoFar: number) => void;
 }
@@ -25,7 +24,7 @@ export async function sendState(opts: SendStateOptions): Promise<number> {
     const size = (await stat(path)).size;
     const stream = createReadStream(path, { highWaterMark: 1 << 20 });
 
-    const res = await fetch(`${opts.destUrl}/state/${opts.sandboxId}/${name}`, {
+    const res = await fetch(`${opts.destUrl}/state/${name}`, {
       method: "POST",
       headers: { "content-type": "application/octet-stream", "content-length": String(size) },
       body: stream as unknown as ReadableStream,

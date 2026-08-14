@@ -39,5 +39,5 @@ chown -R root:root squashfs-root
 truncate -s 1G rootfs.ext4
 mkfs.ext4 -q -F -d squashfs-root rootfs.ext4
 rm -rf squashfs-root
-chown "${SUDO_USER:-root}:${SUDO_USER:-root}" rootfs.ext4
+chown "${SUDO_USER:-root}:" rootfs.ext4
 ls -lh rootfs.ext4

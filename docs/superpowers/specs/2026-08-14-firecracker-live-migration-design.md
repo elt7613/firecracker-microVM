@@ -241,7 +241,7 @@ GET  /v1/sandboxes/:id/migrations/:move/events   SSE progress stream
 
 Semantics chosen for what the README leaves open:
 
-- IDs: `sb_<nanoid>`, `mig_<nanoid>`
+- IDs: `sb_<hex>`, `mig_<hex>` (a random hex token, not a nanoid)
 - `Idempotency-Key` header on POSTs; a repeat returns the original result
 - `409` on a second in-flight migration, carrying the existing migration ID
 - Errors as `{error: {code, message}}` with real status codes
