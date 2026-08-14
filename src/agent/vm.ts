@@ -11,6 +11,7 @@ const GUEST_MAC = "06:00:AC:10:00:02";
 const TAP = "tap0";
 const BOOT_ARGS =
   `console=ttyS0 reboot=k panic=1 ip=${GUEST_IP}::172.16.0.1:255.255.255.252::eth0:off`;
+const GUEST_BOOT_TIMEOUT_MS = 60_000;
 
 export interface VmManagerOptions {
   workerId: string;
@@ -85,6 +86,26 @@ export class VmManager {
     await api.putMachineConfig(spec.vcpu, spec.memoryMb);
     await api.putNetworkInterface("eth0", GUEST_MAC, TAP);
     await api.instanceStart();
+
+    // InstanceStart only means the vCPUs are running. The guest still has to
+    // boot Linux and start its agent, which takes a couple of seconds - so
+    // returning here would hand back a sandbox that refuses the very next
+    // request. boot() resolves only once the guest can actually accept work.
+    await this.waitForGuest(GUEST_BOOT_TIMEOUT_MS);
+  }
+
+  /** Poll the in-guest agent until it answers, or give up. */
+  private async waitForGuest(timeoutMs: number): Promise<void> {
+    const guest = this.guest();
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await guest.ping(1000)) return;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    throw new Error(
+      `guest agent did not answer on ${this.o.guestHost}:52123 within ${timeoutMs}ms ` +
+        `(see ${join(this.o.workDir, "console.log")})`,
+    );
   }
 
   async pause(): Promise<void> {
