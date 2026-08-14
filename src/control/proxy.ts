@@ -53,7 +53,24 @@ export class TcpProxy {
     });
 
     exposure.server = server;
-    await new Promise<void>((r) => server.listen(hostPort, "127.0.0.1", r));
+    let settled = false;
+    // Without this, an EADDRINUSE (or any other bind failure) is an unhandled
+    // 'error' event on the Server - Node kills the process, and since the
+    // listen() promise never settles either way, the request hangs forever
+    // first. After a successful bind, keep logging rather than crashing.
+    server.on("error", (err) => {
+      if (!settled) return; // handled by the listen() rejection below
+      console.error(`[proxy] server error for sandbox ${sandboxId}:`, err);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const onListenError = (err: Error): void => { settled = true; reject(err); };
+      server.once("error", onListenError);
+      server.listen(hostPort, "127.0.0.1", () => {
+        settled = true;
+        server.removeListener("error", onListenError);
+        resolve();
+      });
+    });
     exposure.hostPort = (server.address() as { port: number }).port;
     this.exposures.set(sandboxId, exposure);
     return exposure.hostPort;
@@ -81,9 +98,18 @@ export class TcpProxy {
     inner.on("close", () => { if (session.inner === inner) session.inner = undefined; });
   }
 
+  hasExposure(sandboxId: SandboxId): boolean {
+    return this.exposures.has(sandboxId);
+  }
+
+  /**
+   * A sandbox nobody is connected to needs no cutover - retargeting is a
+   * no-op (not an error) when there is no exposure for it, so a migration
+   * for a sandbox that never exposed a port doesn't fail at the last step.
+   */
   async retarget(sandboxId: SandboxId, host: string, port: number): Promise<void> {
     const exposure = this.exposures.get(sandboxId);
-    if (!exposure) throw new Error(`no exposure for ${sandboxId}`);
+    if (!exposure) return;
     exposure.target = { host, port };
     for (const session of exposure.sessions) {
       session.inner?.destroy();

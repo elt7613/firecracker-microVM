@@ -62,15 +62,27 @@ export function buildApi(deps: ApiDeps): Router {
     return worker(sb.worker).runCommand(command, background ?? false);
   });
 
+  // Only the very first exposure across all sandboxes takes the configured
+  // PROXY_PORT (the demo's well-known client-facing port); every later first
+  // exposure - a second sandbox, a third, etc. - must NOT also try to bind
+  // that same fixed port, or it fails with EADDRINUSE.
+  let fixedPortClaimed = false;
+
   router.post("/v1/sandboxes/:id/ports", async (ctx) => {
     const sb = deps.registry.get(ctx.params.id);
     const { guestPort } = await ctx.body<{ guestPort: number }>();
     const endpoint = await worker(sb.worker).guestEndpoint();
     const existing = sb.ports.find((p) => p.guestPort === guestPort);
+    const requestedHostPort = existing
+      ? existing.hostPort
+      : fixedPortClaimed ? 0 : deps.proxyPort;
     const hostPort = await deps.proxy.expose(
-      sb.id, guestPort, endpoint.host, endpoint.port, existing?.hostPort ?? deps.proxyPort,
+      sb.id, guestPort, endpoint.host, endpoint.port, requestedHostPort,
     );
-    if (!existing) deps.registry.addPort(sb.id, { guestPort, hostPort });
+    if (!existing) {
+      deps.registry.addPort(sb.id, { guestPort, hostPort });
+      fixedPortClaimed = true;
+    }
     return { guestPort, hostPort, url: `tcp://127.0.0.1:${hostPort}` };
   });
 
@@ -94,8 +106,16 @@ export function buildApi(deps: ApiDeps): Router {
       deps.registry.acquireMigrationLock(sb.id, id);
       publish(initial);
 
+      const TERMINAL_PHASES = new Set(["completed", "failed", "rolled_back"]);
       void runner.run(sb.id, destination, id).catch((err) => {
-        publish({ ...(migrations.get(id) ?? initial), phase: "failed", error: String(err?.message ?? err) });
+        const current = migrations.get(id) ?? initial;
+        // MigrationRunner already publishes its own terminal frame (including
+        // `rolled_back`) before it rethrows. Only publish a second `failed`
+        // frame here if that didn't happen - otherwise this clobbers a correct
+        // `rolled_back` with a misleading `failed`, and worse, may write to an
+        // SSE response that the first terminal frame already ended.
+        if (TERMINAL_PHASES.has(current.phase)) return;
+        publish({ ...current, phase: "failed", error: String(err?.message ?? err) });
       });
       return initial;
     });
@@ -116,14 +136,25 @@ export function buildApi(deps: ApiDeps): Router {
       connection: "keep-alive",
     });
 
+    const set = listeners.get(id) ?? new Set<Listener>();
+    listeners.set(id, set);
+
     const send = (p: MigrationProgress): void => {
+      // Belt-and-braces: once ended, this listener must never write again -
+      // primarily guaranteed by removing it from `set` below, but a second
+      // line of defence in case it is ever invoked out of band.
+      if (res.writableEnded) { set.delete(send); return; }
       res.write(`data: ${JSON.stringify(p)}\n\n`);
-      if (["completed", "failed", "rolled_back"].includes(p.phase)) res.end();
+      if (["completed", "failed", "rolled_back"].includes(p.phase)) {
+        res.end();
+        // Remove immediately - do not wait for the request's `close` event,
+        // which can fire late (or not before the next publish), leaving this
+        // listener callable against an already-ended response.
+        set.delete(send);
+      }
     };
 
-    const set = listeners.get(id) ?? new Set<Listener>();
     set.add(send);
-    listeners.set(id, set);
 
     const current = migrations.get(id);
     if (current) send(current);
