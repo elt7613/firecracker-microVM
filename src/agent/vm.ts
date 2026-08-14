@@ -1,4 +1,4 @@
-import { copyFile, stat, rm, mkdir } from "node:fs/promises";
+import { copyFile, stat, rm, mkdir, chown } from "node:fs/promises";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { FcApi } from "./fcapi.js";
@@ -42,8 +42,20 @@ export class VmManager {
     return this.o.workDir;
   }
 
+  /**
+   * The agent runs as root (network namespaces need it) but firecracker is
+   * dropped to the invoking user via setpriv. Anything we create for it must
+   * therefore be owned by that user, or firecracker cannot create its API
+   * socket, write its snapshot files, or open the rootfs read-write - it exits
+   * immediately and the socket never appears.
+   */
+  private async giveToFirecracker(path: string): Promise<void> {
+    await chown(path, this.o.uid, this.o.gid).catch(() => undefined);
+  }
+
   private async startProcess(): Promise<FcApi> {
     await mkdir(this.o.workDir, { recursive: true });
+    await this.giveToFirecracker(this.o.workDir);
     await rm(join(this.o.workDir, "fc.sock"), { force: true });
     this.child = spawnFirecracker({
       ns: this.o.ns,
@@ -63,7 +75,9 @@ export class VmManager {
   async boot(sandboxId: string, spec: SandboxSpec): Promise<void> {
     this.sandboxId = sandboxId;
     await mkdir(this.o.workDir, { recursive: true });
+    await this.giveToFirecracker(this.o.workDir);
     await copyFile(join(this.o.assetsDir, "rootfs.ext4"), join(this.o.workDir, "rootfs.ext4"));
+    await this.giveToFirecracker(join(this.o.workDir, "rootfs.ext4"));
 
     const api = await this.startProcess();
     await api.putBootSource(join(this.o.assetsDir, "vmlinux"), BOOT_ARGS);
@@ -101,6 +115,12 @@ export class VmManager {
   /** Load a received snapshot into a brand new firecracker process. Stays paused. */
   async restore(sandboxId: string): Promise<void> {
     this.sandboxId = sandboxId;
+    // The transferred files were written by the agent as root. Firecracker runs
+    // as the invoking user and needs rootfs.ext4 read-write, so hand all three
+    // over before starting it.
+    for (const f of ["vmstate", "mem", "rootfs.ext4"]) {
+      await this.giveToFirecracker(join(this.o.workDir, f));
+    }
     const api = await this.startProcess();
     await api.loadSnapshot("vmstate", "mem");
   }
