@@ -1,0 +1,15 @@
+# Downloaded/built assets - fetched by `make setup`, never committed
+assets/
+
+# Runtime state: firecracker sockets, snapshots, per-worker working dirs
+run/
+
+node_modules/
+dist/
+*.log
+
+.env
+.env.local
+
+# local claude settings
+.claude/settings.local.json
