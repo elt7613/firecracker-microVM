@@ -1,0 +1,6 @@
+{
+  "workers": [
+    { "id": "worker-a", "url": "http://127.0.0.1:7001" },
+    { "id": "worker-b", "url": "http://127.0.0.1:7002" }
+  ]
+}
