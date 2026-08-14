@@ -280,5 +280,3 @@ registry:
   { "id": "worker-b", "url": "http://127.0.0.1:7002" }
 ]}
 ```
-
-No cloud credentials exist anywhere in the running system.
