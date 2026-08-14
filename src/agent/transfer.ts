@@ -24,11 +24,6 @@ export async function sendState(opts: SendStateOptions): Promise<number> {
     const path = join(opts.workDir, name);
     const size = (await stat(path)).size;
     const stream = createReadStream(path, { highWaterMark: 1 << 20 });
-    stream.on("data", (chunk: string | Buffer) => {
-      const len = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
-      sent += len;
-      opts.onProgress?.(sent);
-    });
 
     const res = await fetch(`${opts.destUrl}/state/${opts.sandboxId}/${name}`, {
       method: "POST",
@@ -40,6 +35,9 @@ export async function sendState(opts: SendStateOptions): Promise<number> {
     if (!res.ok) {
       throw new HttpError(res.status, "transfer_failed", `sending ${name}: ${await res.text()}`);
     }
+
+    sent += size;
+    opts.onProgress?.(sent);
   }
   return sent;
 }
