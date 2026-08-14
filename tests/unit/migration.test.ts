@@ -26,7 +26,6 @@ function mockWorker(
     commitState: async () => { record("commitState"); },
     discardState: async () => { record("discardState"); },
     restore: async () => { record("restore"); },
-    kill: async () => { record("kill"); },
     wipe: async () => { record("wipe"); },
     writeFile: async () => ({ bytes: 0 }),
     runCommand: async () => ({ ok: true }),
@@ -44,7 +43,11 @@ function setup(a: WorkerClient, b: WorkerClient) {
     registry,
     workers: new Map([["worker-a", a], ["worker-b", b]]),
     proxy: { retarget: async (_id, host, port) => { retargets.push({ host, port }); } },
-    onProgress: (p) => phases.push(p.phase),
+    // Some phases (snapshotting, transferring) now emit twice - once before
+    // the work starts, once after with byte counts attached - so this only
+    // records phase *transitions*, which is what "runs every phase in order"
+    // means to assert.
+    onProgress: (p) => { if (phases.at(-1) !== p.phase) phases.push(p.phase); },
   });
   // Mirrors the API handler (Task 12): the caller acquires the migration lock
   // synchronously, then kicks off the run. The runner itself only releases it.
@@ -90,6 +93,20 @@ describe("MigrationRunner", () => {
 
     await expect(s.migrate("worker-b", "mig_1")).rejects.toThrow(/ECONNREFUSED/);
     expect(a.calls).not.toContain("pause");
+    expect(s.registry.get(s.sb.id).worker).toBe("worker-a");
+  });
+
+  it("still attempts resume when pause() itself fails (e.g. a lost response)", async () => {
+    // pause() throwing does not prove firecracker never actually paused - the
+    // request can land and the response get lost. Rollback must attempt
+    // resume() regardless, or the source is left paused forever.
+    const a = mockWorker("worker-a", { pause: async () => { throw new Error("timeout"); } });
+    const b = mockWorker("worker-b");
+    const s = setup(a, b);
+
+    await expect(s.migrate("worker-b", "mig_1")).rejects.toThrow(/timeout/);
+    expect(a.calls).toContain("resume");
+    expect(s.phases).toContain("rolled_back");
     expect(s.registry.get(s.sb.id).worker).toBe("worker-a");
   });
 

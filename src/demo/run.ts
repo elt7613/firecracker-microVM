@@ -64,10 +64,15 @@ async function main(): Promise<void> {
   console.log(`  boot_id continuous     ${report.bootIdContinuous}`);
   console.log(`  pid continuous         ${report.pidContinuous}`);
   console.log(`  counter continuous     ${report.counterContinuous}`);
-  console.log(`\n  RESULT: ${report.passed && !stream.connectionClosed ? "PASS - the VM migrated" : "FAIL"}\n`);
+
+  // All three continuity checks pass trivially if no migration happened at
+  // all - PASS must also confirm the sandbox actually moved to DEST.
+  const migrated = inspected.worker === DEST;
+  const ok = report.passed && !stream.connectionClosed && migrated;
+  console.log(`\n  RESULT: ${ok ? "PASS - the VM migrated" : "FAIL"}\n`);
 
   stream.close();
-  process.exit(report.passed && !stream.connectionClosed ? 0 : 1);
+  process.exit(ok ? 0 : 1);
 }
 
 main().catch((err) => { console.error(err); process.exit(1); });

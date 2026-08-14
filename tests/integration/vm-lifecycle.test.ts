@@ -17,7 +17,7 @@ d("VmManager", () => {
     await ensureWorkerNamespace({ ns: "vmt-a", veth: "vethVT-h", peer: "vethVT-n", octet: 98, uid: 1000 });
     await mkdir(workDir, { recursive: true });
     vm = new VmManager({
-      workerId: "worker-a", ns: "vmt-a", guestHost: "10.0.98.2",
+      ns: "vmt-a", guestHost: "10.0.98.2",
       workDir, assetsDir: ASSETS, uid: 1000, gid: 1000,
     });
   });

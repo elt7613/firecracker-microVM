@@ -14,7 +14,6 @@ const BOOT_ARGS =
 const GUEST_BOOT_TIMEOUT_MS = 60_000;
 
 export interface VmManagerOptions {
-  workerId: string;
   ns: string;
   guestHost: string;
   workDir: string;
@@ -26,7 +25,6 @@ export interface VmManagerOptions {
 export class VmManager {
   private child?: ChildProcess;
   private api?: FcApi;
-  private sandboxId?: string;
 
   constructor(private readonly o: VmManagerOptions) {}
 
@@ -38,11 +36,6 @@ export class VmManager {
     return new GuestClient(this.o.guestHost);
   }
 
-  /** The worker's on-disk directory backing whatever VM is running for this sandbox. */
-  workDirFor(sandboxId: string): string {
-    return this.o.workDir;
-  }
-
   /**
    * The agent runs as root (network namespaces need it) but firecracker is
    * dropped to the invoking user via setpriv. Anything we create for it must
@@ -51,14 +44,20 @@ export class VmManager {
    * immediately and the socket never appears.
    */
   private async giveToFirecracker(path: string): Promise<void> {
-    await chown(path, this.o.uid, this.o.gid).catch(() => undefined);
+    await chown(path, this.o.uid, this.o.gid).catch((err) => {
+      // A failure here means firecracker's API socket never appears (it can't
+      // create it, write snapshot files, or open the rootfs read-write) - the
+      // eventual waitForSocket() timeout is otherwise the only symptom, with
+      // no clue why. Log the real cause.
+      console.error(`[vm] failed to chown ${path} to ${this.o.uid}:${this.o.gid}:`, err);
+    });
   }
 
   private async startProcess(): Promise<FcApi> {
     await mkdir(this.o.workDir, { recursive: true });
     await this.giveToFirecracker(this.o.workDir);
     await rm(join(this.o.workDir, "fc.sock"), { force: true });
-    this.child = spawnFirecracker({
+    const child = spawnFirecracker({
       ns: this.o.ns,
       cwd: this.o.workDir,
       firecrackerPath: join(this.o.assetsDir, "firecracker"),
@@ -66,15 +65,26 @@ export class VmManager {
       gid: this.o.gid,
       consoleLogPath: join(this.o.workDir, "console.log"),
     });
-    const api = new FcApi(join(this.o.workDir, "fc.sock"));
-    await api.waitForSocket();
-    this.api = api;
-    return api;
+    this.child = child;
+    try {
+      const api = new FcApi(join(this.o.workDir, "fc.sock"));
+      await api.waitForSocket();
+      this.api = api;
+      return api;
+    } catch (err) {
+      // Don't leak a firecracker process that never became reachable - a
+      // failed boot must not leave an orphan holding tap0.
+      await killProcess(child);
+      if (this.child === child) this.child = undefined;
+      throw err;
+    }
   }
 
   /** Boot a fresh VM. Backing paths are RELATIVE to the worker's cwd. */
   async boot(sandboxId: string, spec: SandboxSpec): Promise<void> {
-    this.sandboxId = sandboxId;
+    if (this.isRunning()) {
+      throw new Error("a firecracker process is already running on this worker - kill/wipe it first");
+    }
     await mkdir(this.o.workDir, { recursive: true });
     await this.giveToFirecracker(this.o.workDir);
     await copyFile(join(this.o.assetsDir, "rootfs.ext4"), join(this.o.workDir, "rootfs.ext4"));
@@ -135,7 +145,9 @@ export class VmManager {
 
   /** Load a received snapshot into a brand new firecracker process. Stays paused. */
   async restore(sandboxId: string): Promise<void> {
-    this.sandboxId = sandboxId;
+    if (this.isRunning()) {
+      throw new Error("a firecracker process is already running on this worker - kill/wipe it first");
+    }
     // The transferred files were written by the agent as root. Firecracker runs
     // as the invoking user and needs rootfs.ext4 read-write, so hand all three
     // over before starting it.
@@ -150,7 +162,6 @@ export class VmManager {
     if (this.child) await killProcess(this.child);
     this.child = undefined;
     this.api = undefined;
-    this.sandboxId = undefined;
   }
 
   /** Leave the worker empty and clean so it can immediately serve as a destination. */

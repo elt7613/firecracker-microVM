@@ -94,12 +94,19 @@ describe("Router", () => {
       // The client should receive the chunk that was written before the throw.
       expect(text).toBe("data: chunk\n\n");
     } finally {
-      process.removeListener("unhandledRejection", unhandledRejectionHandler);
-      // Allow the event loop to settle.
-      await new Promise((r) => setImmediate(r));
-      await new Promise((r) => setImmediate(r));
-      // Assert no unhandled rejections were collected.
-      expect(rejections).toEqual([]);
+      // The listener must stay installed for the whole window it exists to
+      // observe - removing it before these settle waits meant it was never
+      // listening when the rejection (if any) would actually fire, making
+      // the assertion below vacuously true regardless of the fix it guards.
+      try {
+        // Allow the event loop to settle.
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+        // Assert no unhandled rejections were collected.
+        expect(rejections).toEqual([]);
+      } finally {
+        process.removeListener("unhandledRejection", unhandledRejectionHandler);
+      }
     }
   });
 });

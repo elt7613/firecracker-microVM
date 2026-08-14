@@ -18,6 +18,10 @@ export interface SpawnFcOptions {
  */
 export function spawnFirecracker(opts: SpawnFcOptions): ChildProcess {
   const log = createWriteStream(opts.consoleLogPath, { flags: "a" });
+  // Without this, a failure to open the log file (or any other stream error)
+  // is an unhandled 'error' event and kills the agent process.
+  log.on("error", (err) => console.error(`[vm] console log stream error (${opts.consoleLogPath}):`, err));
+
   const child = spawn(
     "ip",
     [
@@ -27,8 +31,14 @@ export function spawnFirecracker(opts: SpawnFcOptions): ChildProcess {
     ],
     { cwd: opts.cwd, stdio: ["ignore", "pipe", "pipe"] },
   );
+  // Without this, a spawn failure (e.g. `ip` missing from PATH) is an
+  // unhandled 'error' event on the child and kills the agent process.
+  child.on("error", (err) => console.error(`[vm] failed to spawn firecracker in netns ${opts.ns}:`, err));
   child.stdout?.pipe(log);
   child.stderr?.pipe(log);
+  // Close the log stream once there is nothing left to write to it - otherwise
+  // every spawn leaks one open file descriptor for the lifetime of the agent.
+  child.once("exit", () => log.end());
   return child;
 }
 
@@ -39,5 +49,13 @@ export async function killProcess(child: ChildProcess, graceMs = 500): Promise<v
     new Promise<boolean>((r) => child.once("exit", () => r(true))),
     new Promise<boolean>((r) => setTimeout(() => r(false), graceMs)),
   ]);
-  if (!exited) child.kill("SIGKILL");
+  if (!exited) {
+    child.kill("SIGKILL");
+    // Wait for the actual exit - without this, wipe() can rm -rf the working
+    // directory while firecracker still holds `mem` open, e.g. mid-flush.
+    await new Promise<void>((r) => {
+      if (child.exitCode !== null || child.signalCode !== null) return r();
+      child.once("exit", () => r());
+    });
+  }
 }

@@ -44,10 +44,12 @@ export class FcApi {
 
   async waitForSocket(timeoutMs = 6000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
+    let lastError: unknown;
     while (Date.now() < deadline) {
-      try { await stat(this.socketPath); return; } catch { await new Promise((r) => setTimeout(r, 50)); }
+      try { await stat(this.socketPath); return; } catch (err) { lastError = err; await new Promise((r) => setTimeout(r, 50)); }
     }
-    throw new Error(`firecracker api socket never appeared: ${this.socketPath}`);
+    const cause = lastError instanceof Error ? lastError.message : String(lastError);
+    throw new Error(`firecracker api socket never appeared: ${this.socketPath} (last error: ${cause})`);
   }
 
   putBootSource(kernelImagePath: string, bootArgs: string): Promise<void> {

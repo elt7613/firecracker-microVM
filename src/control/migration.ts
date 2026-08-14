@@ -40,6 +40,11 @@ export class MigrationRunner {
 
     // Tracks how far we got, so rollback knows what to undo.
     let paused = false;
+    // Set as soon as pause() is attempted (before it settles), not only once
+    // it resolves: if the request reaches Firecracker but the response is
+    // lost, `paused` never becomes true even though the source really is
+    // paused. Rollback must still try to resume in that case.
+    let pauseAttempted = false;
     let destStarted = false;
     let cutover = false;
     let pauseStart = 0;
@@ -83,14 +88,17 @@ export class MigrationRunner {
         // --- pausing ---
         emit("pausing");
         pauseStart = Date.now();
+        pauseAttempted = true;
         await source.pause();
         paused = true;
 
         // --- snapshotting ---
+        emit("snapshotting");
         sizes = await source.snapshot();
         emit("snapshotting", { bytesTotal: sizes.total });
 
         // --- transferring (the only step we retry) ---
+        emit("transferring");
         let sent = 0;
         for (let attempt = 1; ; attempt++) {
           try {
@@ -155,7 +163,12 @@ export class MigrationRunner {
         // Unwind in reverse order of what we actually did.
         if (destStarted) await dest.wipe().catch(() => undefined);
         await dest.discardState().catch(() => undefined);
-        if (paused) {
+        if (paused || pauseAttempted) {
+          // Harmless on a VM that never actually paused (or isn't running
+          // yet) - Firecracker's /vm Resumed patch on a running VM is a
+          // no-op. Attempting it unconditionally here is what makes the
+          // "pause() request lost its response" case recoverable instead of
+          // leaving the source paused forever.
           await source.resume().catch((e) => console.error(`[migration ${migrationId}] ROLLBACK FAILED:`, e));
           emit("rolled_back", { error: message });
         } else {
