@@ -10,7 +10,7 @@ import type { WorkerClient } from "../../src/control/workerClient.js";
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function fakeWorker(id: string, guestPort: number): WorkerClient {
+function fakeWorker(id: string, guestPort: number, overrides: Partial<WorkerClient> = {}): WorkerClient {
   return {
     id, url: `http://mock/${id}`,
     // A small artificial delay keeps the migration lock held for long enough
@@ -22,11 +22,25 @@ function fakeWorker(id: string, guestPort: number): WorkerClient {
     snapshot: async () => ({ vmstate: 100, mem: 200, rootfs: 300, total: 600 }),
     sendState: async () => ({ bytesSent: 600 }),
     commitState: async () => undefined, discardState: async () => undefined,
-    restore: async () => undefined, kill: async () => undefined, wipe: async () => undefined,
+    restore: async () => undefined, wipe: async () => undefined,
     writeFile: async (_p, c) => ({ bytes: Buffer.byteLength(c) }),
     runCommand: async () => ({ ok: true, pid: 417 }),
     guestPing: async () => true,
+    ...overrides,
   };
+}
+
+/** Binds an ephemeral port, releases it immediately, and returns the number -
+ *  used to get a real, fixed-looking PROXY_PORT for tests that need to
+ *  reproduce "every sandbox's first exposure fights over the same port". */
+async function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const s = createTcp();
+    s.listen(0, "127.0.0.1", () => {
+      const port = (s.address() as { port: number }).port;
+      s.close(() => resolve(port));
+    });
+  });
 }
 
 let api: Server; let guestA: TcpServer; let guestB: TcpServer; let base: string;
@@ -106,5 +120,122 @@ describe("control api + sdk", () => {
     const a = await sandbox.migrate({ destination: "worker-b", idempotencyKey: "same-key" });
     const b = await sandbox.migrate({ destination: "worker-b", idempotencyKey: "same-key" });
     expect(a.id).toBe(b.id);
+  });
+
+  // Regression test for C3: every sandbox's *first* port exposure used to be
+  // forced onto the same fixed PROXY_PORT, so a second sandbox exposing a
+  // port crashed the process with an uncaught EADDRINUSE and hung the
+  // request (the listen() promise never settled either way).
+  it("lets two different sandboxes each expose a port without EADDRINUSE", async () => {
+    const fixedPort = await freePort();
+    const twoProxy = new TcpProxy();
+    const twoRouter = buildApi({
+      registry: new SandboxRegistry(),
+      workers: new Map([
+        ["worker-a", fakeWorker("worker-a", 0)],
+        ["worker-b", fakeWorker("worker-b", 0)],
+      ]),
+      proxy: twoProxy, proxyPort: fixedPort,
+    });
+    const twoApi = createServer((req, res) => twoRouter.handle(req, res));
+    await new Promise<void>((r) => twoApi.listen(0, "127.0.0.1", r));
+    const twoBase = `http://127.0.0.1:${(twoApi.address() as { port: number }).port}`;
+
+    try {
+      const client = createClient(twoBase);
+      const sandboxOne = await client.sandboxes.create({ region: "worker-a" });
+      const sandboxTwo = await client.sandboxes.create({ region: "worker-a" });
+
+      const exposedOne = await sandboxOne.ports.expose({ guestPort: 8080 });
+      const exposedTwo = await sandboxTwo.ports.expose({ guestPort: 8080 });
+
+      // Both calls must resolve (neither hangs, neither throws EADDRINUSE).
+      expect(exposedOne.hostPort).toBeGreaterThan(0);
+      expect(exposedTwo.hostPort).toBeGreaterThan(0);
+      // They cannot both be bound to the same port.
+      expect(exposedOne.hostPort).not.toBe(exposedTwo.hostPort);
+    } finally {
+      await twoProxy.closeAll();
+      twoApi.close();
+    }
+  });
+
+  // Regression test for C4: a sandbox that never exposed a port must still be
+  // able to migrate - retarget is a cutover no-op when there is no exposure,
+  // not a thrown "no exposure for <id>" that unwinds a completed transfer.
+  it("migrates a sandbox that never exposed a port", async () => {
+    const client = createClient(base);
+    const sandbox = await client.sandboxes.create({ region: "worker-a" });
+
+    const migration = await sandbox.migrate({ destination: "worker-b" });
+    const phases: string[] = [];
+    for await (const p of migration.watch()) phases.push(p.phase);
+
+    expect(phases.at(-1)).toBe("completed");
+    expect((await sandbox.inspect()).worker).toBe("worker-b");
+  });
+
+  // Regression test for C1/C2: a migration that fails mid-flight, with a live
+  // SSE subscriber attached, must not raise an unhandled rejection/exception
+  // (which previously killed the whole process, taking the shared TCP proxy
+  // down with it), must terminate the SSE stream exactly once, and both the
+  // stream and the status endpoint must agree the terminal phase is
+  // `rolled_back` - never `failed`, which is unreachable once a real
+  // rollback happened.
+  it("a mid-migration failure with a live SSE subscriber rolls back cleanly, without crashing the process", async () => {
+    // Swap worker-b's `restore` for a failing one, so the migration gets far
+    // enough to actually pause the source (real state changed) and then
+    // blows up - the exact shape that must roll back, not just fail outright.
+    const failProxy = new TcpProxy();
+    const failRouter = buildApi({
+      registry: new SandboxRegistry(),
+      workers: new Map([
+        ["worker-a", fakeWorker("worker-a", 0)],
+        ["worker-b", fakeWorker("worker-b", 0, {
+          restore: async () => { throw new Error("simulated restore failure"); },
+        })],
+      ]),
+      proxy: failProxy, proxyPort: 0,
+    });
+    const failApi = createServer((req, res) => failRouter.handle(req, res));
+    await new Promise<void>((r) => failApi.listen(0, "127.0.0.1", r));
+    const failBase = `http://127.0.0.1:${(failApi.address() as { port: number }).port}`;
+
+    const rejections: unknown[] = [];
+    const exceptions: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    const onException = (err: unknown) => exceptions.push(err);
+    process.on("unhandledRejection", onRejection);
+    process.on("uncaughtException", onException);
+
+    try {
+      const client = createClient(failBase);
+      const sandbox = await client.sandboxes.create({ region: "worker-a" });
+
+      const migration = await sandbox.migrate({ destination: "worker-b" });
+      const phases: string[] = [];
+      for await (const p of migration.watch()) phases.push(p.phase);
+
+      // The stream must terminate exactly once, on the correct terminal phase.
+      const terminal = phases.filter((p) => ["completed", "failed", "rolled_back"].includes(p));
+      expect(terminal).toEqual(["rolled_back"]);
+      expect(phases.at(-1)).toBe("rolled_back");
+
+      // The status endpoint must agree - not `failed`, which the buggy
+      // .catch() in the migrations POST handler used to clobber this with.
+      const status = await migration.status();
+      expect(status.phase).toBe("rolled_back");
+
+      // Give any lingering microtask a chance to surface before asserting.
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      expect(rejections).toEqual([]);
+      expect(exceptions).toEqual([]);
+    } finally {
+      process.removeListener("unhandledRejection", onRejection);
+      process.removeListener("uncaughtException", onException);
+      await failProxy.closeAll();
+      failApi.close();
+    }
   });
 });
