@@ -45,8 +45,14 @@ export class Router {
       let ok = true;
       for (let i = 0; i < parts.length; i++) {
         const seg = route.segments[i];
-        if (seg.startsWith(":")) params[seg.slice(1)] = decodeURIComponent(parts[i]);
-        else if (seg !== parts[i]) { ok = false; break; }
+        if (seg.startsWith(":")) {
+          try {
+            params[seg.slice(1)] = decodeURIComponent(parts[i]);
+          } catch {
+            ok = false;
+            break;
+          }
+        } else if (seg !== parts[i]) { ok = false; break; }
       }
       if (ok) return { route, params };
     }
@@ -54,7 +60,16 @@ export class Router {
   }
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const found = this.match(req.method ?? "GET", req.url ?? "/");
+    let found: { route: Route; params: Record<string, string> } | undefined;
+    try {
+      found = this.match(req.method ?? "GET", req.url ?? "/");
+    } catch {
+      if (!res.headersSent) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "bad_request", message: "malformed request" } }));
+      }
+      return;
+    }
     if (!found) {
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { code: "not_found", message: `no route for ${req.method} ${req.url}` } }));
@@ -73,7 +88,10 @@ export class Router {
       res.end(JSON.stringify(out));
     } catch (err) {
       const e = err instanceof HttpError ? err : new HttpError(500, "internal", String((err as Error)?.message ?? err));
-      if (res.writableEnded) return;
+      if (res.headersSent) {
+        if (res.writable) res.end();
+        return;
+      }
       res.writeHead(e.status, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { code: e.code, message: e.message } }));
     }
@@ -108,10 +126,18 @@ export async function jsonRequest<T>(url: string, opts: JsonRequestOptions = {})
     signal: opts.signal,
   });
   const text = await res.text();
-  const parsed = text ? JSON.parse(text) : {};
+  let parsed: unknown;
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    if (!res.ok) {
+      throw new HttpError(res.status, "http_error", text);
+    }
+    throw new HttpError(502, "bad_json", text);
+  }
   if (!res.ok) {
-    const code = parsed?.error?.code ?? "http_error";
-    const message = parsed?.error?.message ?? text;
+    const code = (parsed as any)?.error?.code ?? "http_error";
+    const message = (parsed as any)?.error?.message ?? text;
     throw new HttpError(res.status, code, message);
   }
   return parsed as T;
