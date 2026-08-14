@@ -1,0 +1,120 @@
+import { copyFile, stat, rm, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import type { ChildProcess } from "node:child_process";
+import { FcApi } from "./fcapi.js";
+import { GuestClient } from "./guest.js";
+import { spawnFirecracker, killProcess } from "./process.js";
+import type { SandboxSpec, SnapshotSizes } from "../shared/types.js";
+
+const GUEST_IP = "172.16.0.2";
+const GUEST_MAC = "06:00:AC:10:00:02";
+const TAP = "tap0";
+const BOOT_ARGS =
+  `console=ttyS0 reboot=k panic=1 ip=${GUEST_IP}::172.16.0.1:255.255.255.252::eth0:off`;
+
+export interface VmManagerOptions {
+  workerId: string;
+  ns: string;
+  guestHost: string;
+  workDir: string;
+  assetsDir: string;
+  uid: number;
+  gid: number;
+}
+
+export class VmManager {
+  private child?: ChildProcess;
+  private api?: FcApi;
+  private sandboxId?: string;
+
+  constructor(private readonly o: VmManagerOptions) {}
+
+  isRunning(): boolean {
+    return !!this.child && this.child.exitCode === null && this.child.signalCode === null;
+  }
+
+  guest(): GuestClient {
+    return new GuestClient(this.o.guestHost);
+  }
+
+  /** The worker's on-disk directory backing whatever VM is running for this sandbox. */
+  workDirFor(sandboxId: string): string {
+    return this.o.workDir;
+  }
+
+  private async startProcess(): Promise<FcApi> {
+    await mkdir(this.o.workDir, { recursive: true });
+    await rm(join(this.o.workDir, "fc.sock"), { force: true });
+    this.child = spawnFirecracker({
+      ns: this.o.ns,
+      cwd: this.o.workDir,
+      firecrackerPath: join(this.o.assetsDir, "firecracker"),
+      uid: this.o.uid,
+      gid: this.o.gid,
+      consoleLogPath: join(this.o.workDir, "console.log"),
+    });
+    const api = new FcApi(join(this.o.workDir, "fc.sock"));
+    await api.waitForSocket();
+    this.api = api;
+    return api;
+  }
+
+  /** Boot a fresh VM. Backing paths are RELATIVE to the worker's cwd. */
+  async boot(sandboxId: string, spec: SandboxSpec): Promise<void> {
+    this.sandboxId = sandboxId;
+    await mkdir(this.o.workDir, { recursive: true });
+    await copyFile(join(this.o.assetsDir, "rootfs.ext4"), join(this.o.workDir, "rootfs.ext4"));
+
+    const api = await this.startProcess();
+    await api.putBootSource(join(this.o.assetsDir, "vmlinux"), BOOT_ARGS);
+    await api.putDrive("rootfs", "rootfs.ext4", true, false);
+    await api.putMachineConfig(spec.vcpu, spec.memoryMb);
+    await api.putNetworkInterface("eth0", GUEST_MAC, TAP);
+    await api.instanceStart();
+  }
+
+  async pause(): Promise<void> {
+    if (!this.api) throw new Error("no vm on this worker");
+    await this.api.pause();
+  }
+
+  async resume(): Promise<void> {
+    if (!this.api) throw new Error("no vm on this worker");
+    await this.api.resume();
+  }
+
+  /** Must be called while paused, so memory and disk are captured at one instant. */
+  async snapshot(): Promise<SnapshotSizes> {
+    if (!this.api) throw new Error("no vm on this worker");
+    await this.api.createSnapshot("vmstate", "mem");
+    const [vmstate, mem, rootfs] = await Promise.all([
+      stat(join(this.o.workDir, "vmstate")),
+      stat(join(this.o.workDir, "mem")),
+      stat(join(this.o.workDir, "rootfs.ext4")),
+    ]);
+    return {
+      vmstate: vmstate.size, mem: mem.size, rootfs: rootfs.size,
+      total: vmstate.size + mem.size + rootfs.size,
+    };
+  }
+
+  /** Load a received snapshot into a brand new firecracker process. Stays paused. */
+  async restore(sandboxId: string): Promise<void> {
+    this.sandboxId = sandboxId;
+    const api = await this.startProcess();
+    await api.loadSnapshot("vmstate", "mem");
+  }
+
+  async kill(): Promise<void> {
+    if (this.child) await killProcess(this.child);
+    this.child = undefined;
+    this.api = undefined;
+    this.sandboxId = undefined;
+  }
+
+  /** Leave the worker empty and clean so it can immediately serve as a destination. */
+  async wipe(): Promise<void> {
+    await this.kill();
+    await rm(this.o.workDir, { recursive: true, force: true });
+  }
+}
