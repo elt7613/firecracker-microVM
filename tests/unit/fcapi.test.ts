@@ -72,4 +72,26 @@ describe("FcApi", () => {
     const { api } = await fakeFirecracker();
     await expect(api.request("PUT", "/fail", {})).rejects.toThrow(/nope/);
   });
+
+  it("rejects on premature socket close (not hangs)", async () => {
+    dir = await mkdtemp(join(tmpdir(), "fcapi-"));
+    const sock = join(dir, "fc.sock");
+    server = createServer((req, res) => {
+      res.writeHead(200);
+      res.write("partial");
+      // Destroy socket without ending response, simulating abrupt connection loss
+      res.socket?.destroy();
+    });
+    await new Promise<void>((r) => server!.listen(sock, r));
+    const api = new FcApi(sock);
+
+    // Test must complete quickly with a timeout, not hang forever
+    // Accept either "connection closed" or "socket hang up" — both indicate connection loss
+    await expect(
+      Promise.race([
+        api.request("PATCH", "/vm", { state: "Paused" }),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("request hung")), 2000)),
+      ])
+    ).rejects.toThrow(/connection closed before response completed|socket hang up/);
+  });
 });

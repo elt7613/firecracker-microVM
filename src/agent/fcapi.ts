@@ -8,6 +8,10 @@ export class FcApi {
   request(method: string, path: string, body: unknown): Promise<void> {
     const payload = JSON.stringify(body);
     return new Promise((resolve, reject) => {
+      let settled = false;
+      let endFired = false;
+      const settle = (fn: () => void) => { if (!settled) { settled = true; fn(); } };
+
       const req = httpRequest(
         {
           socketPath: this.socketPath,
@@ -18,17 +22,22 @@ export class FcApi {
         (res) => {
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("error", (err) => settle(() => reject(err)));
           res.on("end", () => {
+            endFired = true;
             const text = Buffer.concat(chunks).toString();
             if ((res.statusCode ?? 500) >= 400) {
               let msg = text;
               try { msg = JSON.parse(text).fault_message ?? text; } catch { /* keep raw */ }
-              reject(new HttpError(res.statusCode ?? 500, "firecracker_error", `${method} ${path}: ${msg}`));
-            } else resolve();
+              settle(() => reject(new HttpError(res.statusCode ?? 500, "firecracker_error", `${method} ${path}: ${msg}`)));
+            } else settle(() => resolve());
+          });
+          res.on("close", () => {
+            if (!endFired) settle(() => reject(new Error(`${method} ${path}: connection closed before response completed`)));
           });
         },
       );
-      req.on("error", reject);
+      req.on("error", (err) => settle(() => reject(err)));
       req.end(payload);
     });
   }
