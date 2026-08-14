@@ -18,30 +18,62 @@ migration state machine live in
 
 ## Measured results
 
-These figures are real, measured on this machine during a hands-on spike before
-any of this code was written — Firecracker **v1.16.1**, guest kernel **vmlinux
-6.18.39**, rootfs **ubuntu-24.04**, guest **512 MB / 2 vCPU**.
+Firecracker **v1.16.1**, guest kernel **vmlinux 6.18.39**, rootfs
+**ubuntu-24.04**, guest **512 MB / 2 vCPU**, two network namespaces on one
+bare-metal AMD Ryzen 5 5500U host.
 
-A migration between two network namespaces succeeded with `boot_id` unchanged,
-`pid` unchanged (**1030**), and the counter continuing **2 → 2** — it resumed at
-exactly the value it was frozen at, which is the signature of a real freeze; a
-restart would show 0.
+### `make demo` — the real end-to-end run
+
+A live migration of a running Python counter server from worker-a to worker-b,
+across a single client connection that was never reopened:
+
+```
+boot_id continuous     true
+pid continuous         true
+counter continuous     true
+client reconnected     no
+sandbox now on         worker-b
+RESULT: PASS - the VM migrated
+```
 
 | Metric | Measured |
 |---|---|
-| VM pause time | **917 ms** |
-| total migration time | **1273 ms** |
+| VM pause time | **4991 ms** |
+| total migration time | **5182 ms** |
+| longest client-visible event gap | **5099 ms** |
+| bytes moved | **1,610,638,401 B (1536 MiB)** |
+| events collected before / after | 5 / 7 |
+
+The pause is dominated by moving bytes, not by Firecracker. On a full-snapshot
+path the VM is paused for the entire transfer, so guest RAM size *is* the pause
+budget — which is why guests here are 512 MB rather than the 2 GB the task
+description uses as an example.
+
+### Why the numbers are bigger than the earlier prototype
+
+Before any of this code existed, the migration was prototyped by hand and
+reported a 917 ms pause with a 64 ms transfer. **Those transfer figures were not
+real.** They were page-cache artefacts of a local `cat` with no socket and no
+`fsync`. This implementation streams over a real TCP socket between worker agents
+and `fsync`s before load, so the 4991 ms above is what a migration actually
+costs. Reporting the smaller number would have been the more flattering choice
+and the wrong one.
+
+Component sizes are unchanged and worth noting:
+
+| Artifact | Size |
+|---|---|
 | memory file | 536,870,912 B — exactly the configured RAM |
 | vmstate | 25,665 B |
 | rootfs | 1,073,741,824 B |
-| total moved | **1536 MiB** |
 
-**Honesty note.** In that spike the transfer showed 64 ms and the load 127 ms, but
-those were page-cache artefacts of a local `cat` with no socket and no `fsync` —
-not transfer measurements. The implementation here streams over a real TCP socket
-between worker agents and `fsync`s before load, so `make demo` reports honest
-numbers, not spike artefacts. An earlier cold-cache run measured load at 634 ms,
-which is closer to the truth of what a real transfer costs.
+**The rootfs is 67% of every migration and it barely changes.** That is the
+single largest available win: staging a read-only base on both workers and
+moving only a small writable scratch drive would cut roughly two-thirds of the
+pause. This build moves the whole rootfs instead — always correct, no overlayfs,
+no boot-time risk — and the transfer sits behind a `StateTransfer` seam so a
+delta implementation can drop in without touching the state machine. See
+[Limitations](#limitations).
 
 ## Prerequisites
 
@@ -179,11 +211,11 @@ The final report is the deliverable, not a claim:
 
 ```
 === 7. report ===
-  total migration time   1273 ms
-  VM pause time          917 ms
-  longest event gap      ... ms
-  bytes moved            ... (... MiB)
-  events before / after  ... / ...
+  total migration time   5182 ms
+  VM pause time          4991 ms
+  longest event gap      5099 ms
+  bytes moved            1610638401 (1536.0 MiB)
+  events before / after  5 / 7
   client reconnected     no
   sandbox now on         worker-b
   boot_id continuous     true
