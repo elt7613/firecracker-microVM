@@ -64,6 +64,15 @@ describe("Router", () => {
     expect(text).toBe("custom response");
   });
 
+  it("rejects malformed percent-encoding in path params with 400 bad_request", async () => {
+    const r = new Router();
+    r.get("/things/:id/sub/:sub", async (ctx) => ctx.params);
+    const base = await listen(r);
+    await expect(jsonRequest(`${base}/things/%E0%A4/sub/9`)).rejects.toMatchObject({
+      status: 400, code: "bad_request",
+    });
+  });
+
   it("handles errors from SSE handlers that write headers without crashing", async () => {
     const r = new Router();
     r.get("/sse", async (ctx) => {
@@ -72,14 +81,25 @@ describe("Router", () => {
       throw new HttpError(500, "stream_error", "stream failed");
     });
     const base = await listen(r);
-    // This should not throw an unhandled rejection or crash the process.
-    // The error happened after headers were sent, so the response should just end.
+
+    const rejections: unknown[] = [];
+    const unhandledRejectionHandler = (reason: unknown) => {
+      rejections.push(reason);
+    };
+    process.on("unhandledRejection", unhandledRejectionHandler);
+
     try {
-      await fetch(`${base}/sse`);
-    } catch {
-      // Request may fail due to premature connection close, which is fine.
+      const res = await fetch(`${base}/sse`);
+      const text = await res.text();
+      // The client should receive the chunk that was written before the throw.
+      expect(text).toBe("data: chunk\n\n");
+    } finally {
+      process.removeListener("unhandledRejection", unhandledRejectionHandler);
+      // Allow the event loop to settle.
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      // Assert no unhandled rejections were collected.
+      expect(rejections).toEqual([]);
     }
-    // If we get here, the process didn't crash, which is the goal.
-    expect(true).toBe(true);
   });
 });
